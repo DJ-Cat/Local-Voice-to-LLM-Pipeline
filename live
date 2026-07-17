@@ -1,0 +1,3 @@
+#!/bin/zsh
+# Convenience launcher — runs live_transcribe.py with the project's virtualenv.
+exec "$(dirname "$0")/.venv/bin/python" "$(dirname "$0")/live_transcribe.py" "$@"
