@@ -1,3 +1,5 @@
-#!/bin/zsh
+#!/bin/sh
 # Convenience launcher — runs speak.py with the project's virtualenv.
-exec "$(dirname "$0")/.venv/bin/python" "$(dirname "$0")/speak.py" "$@"
+DIR="$(cd "$(dirname "$0")" && pwd)"
+[ -x "$DIR/.venv/bin/python" ] || { echo "No .venv found — run ./setup.sh first." >&2; exit 1; }
+exec "$DIR/.venv/bin/python" "$DIR/speak.py" "$@"

@@ -2,293 +2,354 @@
 """Voice conversation with Claude: microphone -> Whisper -> Claude -> Piper.
 
 Speak into the microphone; when you pause, your words are transcribed and
-sent to Claude, and the answer is spoken back through the speakers. The
-reply streams sentence by sentence, so Claude starts talking while it is
-still "thinking of" the rest.
+sent to Claude, and the answer is spoken back. The reply streams sentence
+by sentence and the next sentence is synthesized while the current one
+plays, so Claude starts talking early and without gaps. With --barge-in
+you can interrupt Claude by talking (use headphones).
 
 Speech recognition and speech synthesis run locally; only the conversation
-text goes to Claude — either through the Claude API (ANTHROPIC_API_KEY) or
-through the logged-in `claude` CLI (no key needed). Picked automatically,
-or force one with --backend.
+text goes to Claude — either through the Claude API (credentials needed)
+or through the logged-in `claude` CLI. Picked automatically, or force one
+with --backend.
 
 Usage:
     python voice_loop.py                 # start a conversation
     python voice_loop.py -l de           # lock the transcription language
+    python voice_loop.py --barge-in      # interrupt Claude by speaking
+    python voice_loop.py --tools web,calendar   # let Claude search and check your calendar
+    python voice_loop.py --tools code --code-dir ~/Projects/app  # coding agents
     python voice_loop.py --text "Hallo"  # one typed exchange, no microphone
 """
 
 import argparse
+import contextlib
+import collections
 import queue
-import re
-import shutil
-import subprocess
 import sys
-import uuid
+import threading
+import time
 
-import numpy as np
+from audio import (BLOCK_SECONDS, Microphone, VoiceDetector, calibrate,
+                   parse_device, record_utterance)
+from llm import (DEFAULT_EFFORT, DEFAULT_FILE_DIRS, DEFAULT_MODEL, EFFORTS,
+                 TOOL_NAMES, BackendError, make_backend)
+from stt import ENGINES, MODEL_SIZES
+from tts import DEFAULT_VOICES, SentenceSplitter, SpeechPipeline, VoiceBank
 
-from speak import DEFAULT_VOICES, guess_language, load_voice
-
-SAMPLE_RATE = 16000          # Whisper's native sample rate
-BLOCK_SECONDS = 0.1
-LEAD_SILENCE_KEEP = 0.5      # seconds of audio kept before speech starts
-MAX_UTTERANCE_SECONDS = 28.0
-
-SENTENCE_END = re.compile(r"(?<=[.!?…])\s+|\n+")
-
-SYSTEM_PROMPT = (
-    "You are a friendly voice assistant. Your replies are spoken aloud by a "
-    "text-to-speech engine, so answer briefly and conversationally — usually "
-    "one to three sentences — in plain prose: no markdown, no lists, no code, "
-    "no emoji. Always reply in the language the user spoke (German or "
-    "English). Give only your final answer, without meta-commentary."
-)
+BARGE_IN_SECONDS = 0.3        # this much continuous speech interrupts Claude
+BARGE_IN_KEEP_SECONDS = 1.0   # audio kept from before the interruption
+ECHO_TAIL_SECONDS = 0.15      # ignore the mic briefly after Claude stops
 
 
-def rms(block: np.ndarray) -> float:
-    return float(np.sqrt(np.mean(block ** 2))) if block.size else 0.0
+class BargeInWatcher(threading.Thread):
+    """While Claude speaks, listens for the user talking over it."""
+
+    def __init__(self, mic: Microphone, detector: VoiceDetector, on_barge_in):
+        super().__init__(daemon=True)
+        self.mic = mic
+        self.detector = detector
+        self.on_barge_in = on_barge_in
+        self.stop_event = threading.Event()
+        self.triggered = threading.Event()
+        self.recent: collections.deque = collections.deque(
+            maxlen=int(BARGE_IN_KEEP_SECONDS / BLOCK_SECONDS))
+
+    def run(self) -> None:
+        self.mic.drain()
+        self.detector.reset()
+        needed = max(1, round(BARGE_IN_SECONDS / BLOCK_SECONDS))
+        run = 0
+        while not self.stop_event.is_set():
+            block = self.mic.read(timeout=0.1)
+            if block is None:
+                continue
+            self.recent.append(block)
+            run = run + 1 if self.detector.is_speech(block) else 0
+            if run >= needed:
+                self.triggered.set()
+                self.on_barge_in()
+                return
+
+    def stop(self) -> list:
+        self.stop_event.set()
+        self.join(timeout=1)
+        return list(self.recent) if self.triggered.is_set() else []
 
 
-def listen(sd, device, gate: float, pause: float) -> np.ndarray:
-    """Record one utterance: wait for speech, stop after `pause` s of silence."""
-    blocks: queue.Queue[np.ndarray] = queue.Queue()
+def exchange(user_text: str, language: str | None, backend,
+             speech: SpeechPipeline, mic: Microphone | None = None,
+             detector: VoiceDetector | None = None, barge_in: bool = False) -> list:
+    """Send one user turn to Claude and speak the reply.
 
-    def callback(indata, frames, time_info, status):
-        blocks.put(indata[:, 0].copy())
-
-    audio = np.zeros(0, dtype=np.float32)
-    has_speech = False
-    trailing_silence = 0.0
-    with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32",
-                        blocksize=int(SAMPLE_RATE * BLOCK_SECONDS),
-                        device=device, callback=callback):
-        while True:
-            block = blocks.get()
-            audio = np.concatenate([audio, block])
-            if rms(block) >= gate:
-                has_speech = True
-                trailing_silence = 0.0
-            else:
-                trailing_silence += len(block) / SAMPLE_RATE
-            if not has_speech:
-                audio = audio[-int(SAMPLE_RATE * LEAD_SILENCE_KEEP):]
-            elif (trailing_silence >= pause
-                  or len(audio) / SAMPLE_RATE >= MAX_UTTERANCE_SECONDS):
-                return audio
-
-
-class Speaker:
-    """Speaks text with the Piper voice matching the text's language."""
-
-    def __init__(self, sd, device, rate: float, override_lang: str | None):
-        from piper.config import SynthesisConfig
-        self.sd = sd
-        self.device = device
-        self.syn_config = SynthesisConfig(length_scale=1.0 / rate)
-        self.override_lang = override_lang
-        self.voices: dict[str, object] = {}
-
-    def voice_for(self, text: str):
-        lang = self.override_lang or guess_language(text)
-        if lang not in self.voices:
-            self.voices[lang] = load_voice(DEFAULT_VOICES[lang])
-        return self.voices[lang]
-
-    def say(self, text: str, stream) -> None:
-        for chunk in self.voice_for(text).synthesize(text, syn_config=self.syn_config):
-            stream.write(chunk.audio_float_array.reshape(-1, 1))
-
-    def output_stream(self, text: str):
-        return self.sd.OutputStream(
-            samplerate=self.voice_for(text).config.sample_rate,
-            channels=1, dtype="float32", device=self.device)
-
-
-class ClaudeCli:
-    """Chat via the logged-in `claude` CLI — no API key needed.
-
-    The CLI keeps the conversation itself: the first call creates a session,
-    later calls resume it.
+    Returns audio blocks the user spoke while interrupting (empty if not).
     """
+    print("Claude:")
+    watcher = None
+    if barge_in and mic is not None:
+        def interrupt():
+            speech.interrupt()
+            backend.cancel()
+        watcher = BargeInWatcher(mic, detector, interrupt)
+        watcher.start()
 
-    def __init__(self, model: str | None):
-        self.model = model
-        self.session_id = str(uuid.uuid4())
-        self.started = False
-
-    def ask(self, text: str) -> str:
-        cmd = ["claude", "-p", "--tools", "",
-               "--append-system-prompt", SYSTEM_PROMPT]
-        cmd += ["--resume" if self.started else "--session-id", self.session_id]
-        if self.model:
-            cmd += ["--model", self.model]
-        cmd.append(text)
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode != 0:
-            raise RuntimeError(result.stderr.strip() or "claude CLI failed")
-        self.started = True
-        return result.stdout.strip()
-
-
-def speak_text(text: str, speaker: Speaker) -> None:
-    """Print and speak a complete reply, sentence by sentence."""
-    sentences = [s.strip() for s in SENTENCE_END.split(text) if s.strip()]
-    if not sentences:
-        return
-    out = speaker.output_stream(sentences[0])
-    out.start()
+    splitter = SentenceSplitter()
     try:
-        for sentence in sentences:
-            print(f"  {sentence}")
-            speaker.say(sentence, out)
+        for piece in backend.stream_reply(user_text, language):
+            if watcher is not None and watcher.triggered.is_set():
+                break
+            for sentence in splitter.feed(piece):
+                speech.say(sentence, language)
+        for sentence in splitter.flush():
+            speech.say(sentence, language)
+    except BackendError as e:
+        print(f"  ({backend.name} error: {e} — try again)")
     finally:
-        out.stop()
-        out.close()
+        # wait for playback to finish — or for the user to interrupt it
+        while not speech.wait(timeout=0.05):
+            if watcher is not None and watcher.triggered.is_set():
+                break
+
+    if watcher is not None:
+        preroll = watcher.stop()
+        if preroll:
+            speech.interrupt()
+            print("  (interrupted)")
+            return preroll
+    if mic is not None:
+        time.sleep(ECHO_TAIL_SECONDS)
+        mic.drain()   # don't transcribe Claude's own voice
+    return []
 
 
-def respond(client, model: str, history: list, speaker: Speaker) -> str:
-    """Stream Claude's reply, speaking each sentence as soon as it's complete."""
-    reply_parts: list[str] = []
-    buffer = ""
-    out = None
-    try:
-        with client.messages.stream(model=model, max_tokens=1024,
-                                    system=SYSTEM_PROMPT,
-                                    messages=history) as stream:
-            for text in stream.text_stream:
-                buffer += text
-                *done, buffer = SENTENCE_END.split(buffer)
-                for sentence in done:
-                    if not sentence.strip():
-                        continue
-                    if out is None:
-                        out = speaker.output_stream(sentence)
-                        out.start()
-                    print(f"  {sentence.strip()}")
-                    reply_parts.append(sentence.strip())
-                    speaker.say(sentence.strip(), out)
-        if buffer.strip():
-            if out is None:
-                out = speaker.output_stream(buffer)
-                out.start()
-            print(f"  {buffer.strip()}")
-            reply_parts.append(buffer.strip())
-            speaker.say(buffer.strip(), out)
-    finally:
-        if out is not None:
-            out.stop()
-            out.close()
-    return " ".join(reply_parts)
+TOOL_LABELS = {
+    "WebSearch": "searching the web", "WebFetch": "reading a web page",
+    "Read": "reading a file", "Grep": "searching files", "Glob": "looking for files",
+    "calendar_events": "checking the calendar",
+    "propose_calendar_event": "preparing a calendar event",
+    "list_shortcuts": "listing shortcuts", "propose_shortcut": "preparing a shortcut",
+    "confirm_action": "carrying it out", "cancel_action": "cancelling",
+    "whatsapp_chats": "looking at WhatsApp", "whatsapp_messages": "reading WhatsApp",
+    "whatsapp_search": "searching WhatsApp", "telegram_chats": "looking at Telegram",
+    "telegram_messages": "reading Telegram", "telegram_search": "searching Telegram",
+    "mail_inbox": "checking mail", "mail_search": "searching mail",
+    "mail_read": "reading an email",
+    "coding_projects": "looking at your projects",
+    "propose_coding_task": "preparing a coding task",
+    "coding_tasks": "checking the coding tasks",
+    "coding_task_result": "reading a coding result",
+    "open_coding_task": "opening the coding window",
+    "stop_coding_task": "stopping a coding task",
+}
+
+
+def describe_tool(name: str) -> str:
+    return TOOL_LABELS.get(name.removeprefix("mcp__talk__"), f"using {name}")
+
+
+CODING_NOTICES = {
+    "de": {"done": "Die Coding-Aufgabe „{}“ ist fertig.",
+           "needs you": "Die Coding-Aufgabe „{}“ braucht dich in ihrem Fenster."},
+    "en": {"done": "The coding task “{}” is done.",
+           "needs you": "The coding task “{}” needs you in its window."},
+}
+
+
+class CodingMonitor:
+    """Polls ./talk's coding agents in the background and queues a notice
+    whenever one finishes or waits for the user."""
+
+    def __init__(self, interval: float = 5.0):
+        import coding
+        self.watcher = coding.Watcher()
+        self.interval = interval
+        self.notices: queue.Queue = queue.Queue()
+        self.notes: list[str] = []       # told to Claude with the next turn
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            for agent, state in self.watcher.changes():
+                self.notices.put((agent.title, state))
+            self._stop.wait(self.interval)
+
+    def pending(self) -> bool:
+        return not self.notices.empty()
+
+    def take(self, language: str | None) -> list[str]:
+        texts = CODING_NOTICES.get(language or "", CODING_NOTICES["en"])
+        out = []
+        while not self.notices.empty():
+            title, state = self.notices.get_nowait()
+            out.append(texts[state].format(title))
+            self.notes.append(f"coding task '{title}' is now {state}")
+        return out
+
+    def note_for_claude(self) -> str:
+        if not self.notes:
+            return ""
+        note = "(Meanwhile: " + "; ".join(self.notes) + ".) "
+        self.notes.clear()
+        return note
+
+
+def parse_tools(value: str) -> set[str]:
+    names = {t.strip() for t in value.split(",") if t.strip()}
+    if "all" in names:
+        return set(TOOL_NAMES)
+    unknown = names - set(TOOL_NAMES)
+    if unknown:
+        raise argparse.ArgumentTypeError(
+            f"unknown tool(s): {', '.join(sorted(unknown))} "
+            f"(choose from {', '.join(TOOL_NAMES)}, all)")
+    return names
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Talk with Claude by voice (Whisper + Claude API + Piper).")
-    parser.add_argument("-m", "--model", default="base",
-                        choices=["tiny", "base", "small", "medium", "large-v3", "turbo"],
+        description="Talk with Claude by voice (Whisper + Claude + Piper).")
+    parser.add_argument("-m", "--model", default="base", choices=MODEL_SIZES,
                         help="Whisper model size (default: base)")
+    parser.add_argument("--engine", default="auto", choices=ENGINES,
+                        help="speech recognition engine (default: auto — mlx "
+                             "on Apple Silicon, otherwise faster-whisper)")
     parser.add_argument("-l", "--language", choices=sorted(DEFAULT_VOICES),
                         help="lock transcription and voice language "
                              "(default: auto-detect)")
     parser.add_argument("--backend", choices=["auto", "api", "cli"], default="auto",
-                        help="'api' uses ANTHROPIC_API_KEY, 'cli' uses the "
-                             "logged-in claude CLI (default: auto — api if a "
-                             "key is set, otherwise cli)")
+                        help="'api' uses Anthropic API credentials, 'cli' the "
+                             "logged-in claude CLI (default: api if "
+                             "credentials exist, otherwise cli)")
     parser.add_argument("--claude-model", default=None,
-                        help="Claude model (default: claude-opus-4-8 on the "
-                             "api backend, your CLI default on the cli backend)")
+                        help=f"Claude model (default: {DEFAULT_MODEL} on the api "
+                             "backend, your CLI default on the cli backend; "
+                             "or set TALK_CLAUDE_MODEL)")
+    parser.add_argument("--effort", default=DEFAULT_EFFORT, choices=EFFORTS,
+                        help=f"how hard Claude thinks; lower answers sooner "
+                             f"(default: {DEFAULT_EFFORT})")
     parser.add_argument("-r", "--rate", type=float, default=1.0,
                         help="speaking speed, higher is faster (default: 1.0)")
     parser.add_argument("-d", "--device", default=None,
-                        help="audio device name or index (default: system default)")
-    parser.add_argument("--gate", type=float, default=0.006,
-                        help="mic silence threshold (RMS, default: 0.006)")
+                        help="input device name or index (default: system default)")
+    parser.add_argument("--output-device", default=None,
+                        help="output device name or index (default: system default)")
+    parser.add_argument("--vad", choices=["silero", "rms"], default="silero",
+                        help="speech detection: 'silero' neural VAD (robust to "
+                             "noise) or 'rms' loudness gate (default: silero)")
+    parser.add_argument("--gate", type=float, default=None,
+                        help="loudness threshold for --vad rms (default: "
+                             "measured from room noise at startup)")
     parser.add_argument("--pause", type=float, default=0.9,
                         help="seconds of silence that end your turn (default: 0.9)")
+    parser.add_argument("--barge-in", action="store_true",
+                        help="interrupt Claude by speaking (use headphones, "
+                             "or Claude's voice will interrupt itself)")
+    parser.add_argument("--tools", type=parse_tools, default=set(),
+                        help="let Claude use tools, comma-separated: "
+                             f"{', '.join(TOOL_NAMES)} or 'all' (cli backend; "
+                             "default: none)")
+    parser.add_argument("--files-dir", action="append", default=None,
+                        metavar="DIR",
+                        help="folder the 'files' tool may read (repeatable; "
+                             f"default: {', '.join(DEFAULT_FILE_DIRS)})")
+    parser.add_argument("--allow-shortcut", action="append", default=[],
+                        metavar="NAME",
+                        help="a macOS Shortcut Claude may run after you agree "
+                             "(repeatable; for --tools shortcuts)")
+    parser.add_argument("--code-dir", action="append", default=[], metavar="DIR",
+                        help="project folder coding agents may work in "
+                             "(repeatable; the first is the default; for "
+                             "--tools code)")
+    parser.add_argument("--code-permission-mode", default="acceptEdits",
+                        choices=["default", "acceptEdits", "auto", "plan"],
+                        help="permission mode of coding agents (default: "
+                             "acceptEdits — edits run, commands ask in the "
+                             "agent's window)")
     parser.add_argument("--text", default=None,
                         help="send one typed message instead of using the mic "
                              "(for testing)")
     args = parser.parse_args()
+    if "code" in args.tools and not args.code_dir:
+        parser.error("--tools code needs at least one --code-dir PROJECT_FOLDER")
 
     import sounddevice as sd
+    from piper.config import SynthesisConfig
 
-    device = args.device
-    if device is not None and device.isdigit():
-        device = int(device)
+    backend = make_backend(args.backend, args.claude_model, args.effort,
+                           tools=args.tools, file_dirs=args.files_dir,
+                           allowed_shortcuts=args.allow_shortcut,
+                           code_dirs=args.code_dir,
+                           code_permission_mode=args.code_permission_mode)
+    if backend.name == "cli":
+        print("(using the claude CLI)")
+    if args.tools:
+        print(f"(tools: {', '.join(sorted(args.tools))})")
+        backend.on_tool = lambda name: print(f"  ({describe_tool(name)}…)", flush=True)
 
-    backend = args.backend
-    client = None
-    if backend in ("auto", "api"):
-        import anthropic
-        client = anthropic.Anthropic()
-        has_creds = not (client.api_key is None and client.auth_token is None
-                         and client.credentials is None)
-        if backend == "auto":
-            backend = "api" if has_creds else "cli"
-        elif not has_creds:
-            sys.exit("No Claude API credentials found. Set ANTHROPIC_API_KEY, "
-                     "or use --backend cli to go through the claude CLI.")
-    if backend == "cli":
-        if not shutil.which("claude"):
-            sys.exit("Neither ANTHROPIC_API_KEY is set nor the claude CLI "
-                     "installed — one of the two is needed to reach Claude.")
-        cli = ClaudeCli(args.claude_model)
-        print("(using the claude CLI — replies take a few extra seconds)")
+    voices = VoiceBank(language=args.language)
+    for lang in [args.language] if args.language else DEFAULT_VOICES:
+        voices.voice_for("", lang)   # load now, not in the middle of a reply
+    speech = SpeechPipeline(
+        sd, voices, SynthesisConfig(length_scale=1.0 / args.rate),
+        device=parse_device(args.output_device),
+        on_sentence=lambda text: print(f"  {text}", flush=True))
 
-    speaker = Speaker(sd, device, args.rate, args.language)
-    history: list[dict] = []
+    with speech:
+        if args.text:
+            print(f"You: {args.text}")
+            exchange(args.text, args.language, backend, speech)
+            return 0
 
-    def exchange(user_text: str) -> None:
-        print("Claude:")
-        if backend == "cli":
+        from stt import Transcriber
+        print(f"Loading Whisper model '{args.model}'...")
+        transcriber = Transcriber(args.model, args.engine)
+        detector = VoiceDetector(args.vad, gate=args.gate)
+        language = args.language
+
+        monitor = CodingMonitor() if "code" in args.tools else None
+        with Microphone(sd, parse_device(args.device)) as mic, \
+                (monitor or contextlib.nullcontext()):
+            calibrate(mic, detector)
+            print(f"Speech recognition: {transcriber.name}. "
+                  "Say something — Claude answers out loud. Ctrl+C to stop.\n")
+            preroll: list = []
             try:
-                speak_text(cli.ask(user_text), speaker)
-            except RuntimeError as e:
-                print(f"  (claude CLI error: {e} — try again)")
-            return
-        history.append({"role": "user", "content": user_text})
-        try:
-            reply = respond(client, args.claude_model or "claude-opus-4-8",
-                            history, speaker)
-        except anthropic.AuthenticationError:
-            sys.exit("No valid API key. Set ANTHROPIC_API_KEY in your shell "
-                     "(get one at https://platform.claude.com).")
-        except anthropic.APIError as e:
-            print(f"  (API error: {e.message} — try again)")
-            history.pop()
-            return
-        history.append({"role": "assistant", "content": reply})
-        del history[:-40]  # bound the conversation we resend each turn
-
-    if args.text:
-        print(f"You: {args.text}")
-        exchange(args.text)
-        return 0
-
-    print(f"Loading Whisper model '{args.model}'...")
-    from faster_whisper import WhisperModel
-    whisper = WhisperModel(args.model, device="cpu", compute_type="int8")
-    language = args.language
-
-    print("Say something — Claude answers out loud. Ctrl+C to stop.\n")
-    try:
-        while True:
-            print("🎤 listening...", end="\r", flush=True)
-            audio = listen(sd, device, args.gate, args.pause)
-            segments, info = whisper.transcribe(
-                audio, language=language, beam_size=1,
-                condition_on_previous_text=False, without_timestamps=True,
-                vad_filter=True)
-            user_text = " ".join(s.text.strip() for s in segments).strip()
-            if not user_text:
-                continue
-            if language is None:
-                language = info.language if info.language in DEFAULT_VOICES else "en"
-            print(f"\033[KYou: {user_text}")
-            exchange(user_text)
-            print()
-    except KeyboardInterrupt:
-        print("\nBye.")
+                while True:
+                    print("🎤 listening...", end="\r", flush=True)
+                    audio = record_utterance(
+                        mic, detector, args.pause, preroll,
+                        should_yield=monitor.pending if monitor else None)
+                    if audio is None:            # a coding task changed state
+                        for notice in monitor.take(language):
+                            print(f"\033[K  🛠  {notice}")
+                            speech.say(notice, language)
+                        speech.wait()
+                        time.sleep(ECHO_TAIL_SECONDS)
+                        mic.drain()
+                        continue
+                    user_text, detected = transcriber.transcribe(audio, language)
+                    preroll = []
+                    if not user_text:
+                        continue
+                    if language is None and detected in DEFAULT_VOICES:
+                        language = detected   # lock: no detection lag from now on
+                    print(f"\033[KYou: {user_text}")
+                    if monitor:
+                        user_text = monitor.note_for_claude() + user_text
+                    preroll = exchange(user_text, language or detected, backend,
+                                       speech, mic, detector, args.barge_in)
+                    print()
+            except KeyboardInterrupt:
+                speech.interrupt()
+                backend.cancel()
+                print("\nBye.")
     return 0
 
 

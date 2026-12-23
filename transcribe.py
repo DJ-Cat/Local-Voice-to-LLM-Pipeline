@@ -13,6 +13,8 @@ import sys
 import time
 from pathlib import Path
 
+from stt import ENGINES, MODEL_SIZES, Transcriber, decode_audio
+
 SUPPORTED_EXTENSIONS = {".mp3", ".opus"}
 
 
@@ -45,14 +47,14 @@ def format_timestamp(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
 
-def transcribe_file(model, audio_path: Path, output_path: Path,
+def transcribe_file(transcriber: Transcriber, audio_path: Path, output_path: Path,
                     language: str | None, timestamps: bool) -> None:
-    segments, info = model.transcribe(str(audio_path), language=language,
-                                      vad_filter=True)
+    audio = decode_audio(audio_path)
+    segments, detected, probability = transcriber.transcribe_long(audio, language)
 
-    duration = format_timestamp(info.duration)
-    print(f"  language: {info.language} "
-          f"(probability {info.language_probability:.0%}), length: {duration}")
+    duration = format_timestamp(len(audio) / 16000)
+    confidence = f" (probability {probability:.0%})" if probability is not None else ""
+    print(f"  language: {detected}{confidence}, length: {duration}")
 
     lines: list[str] = []
     for segment in segments:
@@ -79,9 +81,11 @@ def main() -> int:
                         help="audio files (.mp3/.opus) or folders containing them")
     parser.add_argument("-o", "--output-dir", type=Path, default=None,
                         help="directory for .txt files (default: next to each audio file)")
-    parser.add_argument("-m", "--model", default="base",
-                        choices=["tiny", "base", "small", "medium", "large-v3", "turbo"],
+    parser.add_argument("-m", "--model", default="base", choices=MODEL_SIZES,
                         help="Whisper model size (default: base; bigger = more accurate, slower)")
+    parser.add_argument("--engine", default="auto", choices=ENGINES,
+                        help="speech recognition engine (default: auto — mlx "
+                             "on Apple Silicon, otherwise faster-whisper)")
     parser.add_argument("-l", "--language", default=None,
                         help="language code like 'en' or 'de' (default: auto-detect)")
     parser.add_argument("-t", "--timestamps", action="store_true",
@@ -100,8 +104,8 @@ def main() -> int:
 
     print(f"Loading Whisper model '{args.model}' "
           f"(first run downloads it, then it's cached)...")
-    from faster_whisper import WhisperModel
-    model = WhisperModel(args.model, device="cpu", compute_type="int8")
+    transcriber = Transcriber(args.model, args.engine)
+    print(f"  using {transcriber.name}")
 
     failures = 0
     for i, audio_path in enumerate(files, 1):
@@ -115,7 +119,7 @@ def main() -> int:
 
         start = time.monotonic()
         try:
-            transcribe_file(model, audio_path, output_path,
+            transcribe_file(transcriber, audio_path, output_path,
                             args.language, args.timestamps)
         except Exception as exc:
             failures += 1
