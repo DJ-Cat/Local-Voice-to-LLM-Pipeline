@@ -2,8 +2,9 @@
 """Text-to-speech using Piper (runs locally) — the voice counterpart to ./live.
 
 Reads text from arguments or stdin and speaks it through the speakers.
-When reading from a pipe, each line is spoken as soon as it arrives, so a
-program (e.g. an AI) can stream its answer and be heard while still "typing".
+When reading from a pipe, each line is spoken as soon as it arrives (and the
+next line is prepared while the current one plays), so a program (e.g. an
+AI) can stream its answer and be heard while still "typing".
 
 Usage:
     python speak.py "Hallo, wie geht es dir?"      # speak one sentence (auto voice)
@@ -15,49 +16,13 @@ Usage:
 """
 
 import argparse
-import re
 import sys
 import wave
 from pathlib import Path
 
-VOICES_DIR = Path(__file__).parent / "voices"
-DEFAULT_VOICES = {"de": "de_DE-thorsten-high", "en": "en_US-lessac-medium"}
-
-# Crude but effective: German text contains these far more often than English.
-GERMAN_HINTS = re.compile(
-    r"[äöüßÄÖÜ]|\b(und|nicht|ich|das|die|der|ist|ein|eine|mit|für|wie|aber)\b",
-    re.IGNORECASE)
-
-
-def list_voices() -> list[str]:
-    return sorted(p.stem for p in VOICES_DIR.glob("*.onnx"))
-
-
-def guess_language(text: str) -> str:
-    return "de" if len(GERMAN_HINTS.findall(text)) >= 2 else "en"
-
-
-def resolve_voice(name: str) -> Path:
-    path = Path(name)
-    if path.suffix == ".onnx" and path.exists():
-        return path
-    path = VOICES_DIR / f"{name}.onnx"
-    if path.exists():
-        return path
-    available = ", ".join(list_voices()) or "none downloaded"
-    sys.exit(f"Voice '{name}' not found in {VOICES_DIR} (available: {available}).\n"
-             f"Download more with: .venv/bin/python -m piper.download_voices "
-             f"NAME --download-dir voices")
-
-
-def load_voice(name: str):
-    from piper import PiperVoice
-    return PiperVoice.load(resolve_voice(name))
-
-
-def speak(voice, text: str, syn_config, stream) -> None:
-    for chunk in voice.synthesize(text, syn_config=syn_config):
-        stream.write(chunk.audio_float_array.reshape(-1, 1))
+from audio import parse_device
+from tts import (DEFAULT_VOICES, SpeechPipeline, VoiceBank, clean_for_speech,
+                 list_voices, split_sentences)
 
 
 def main() -> int:
@@ -90,51 +55,35 @@ def main() -> int:
             print(name)
         return 0
 
-    device = args.device
-    if device is not None and device.isdigit():
-        device = int(device)
-
     text = " ".join(args.text).strip()
     if not text and sys.stdin.isatty():
         parser.error("no text given (pass it as arguments or pipe it in)")
 
     from piper.config import SynthesisConfig
     syn_config = SynthesisConfig(length_scale=1.0 / args.rate, volume=args.volume)
-
-    language = args.language or guess_language(text or "")
-    voice_name = args.voice or DEFAULT_VOICES[language]
-    voice = load_voice(voice_name)
-    sample_rate = voice.config.sample_rate
+    voices = VoiceBank(voice=args.voice, language=args.language)
 
     if args.output:
+        text = clean_for_speech(text or sys.stdin.read())
+        voice = voices.voice_for(text)
         with wave.open(str(args.output), "wb") as wav_file:
-            voice.synthesize_wav(text or sys.stdin.read(), wav_file,
-                                 syn_config=syn_config)
+            voice.synthesize_wav(text, wav_file, syn_config=syn_config)
         print(f"Saved to {args.output}")
         return 0
 
     import sounddevice as sd
 
-    with sd.OutputStream(samplerate=sample_rate, channels=1, dtype="float32",
-                         device=device) as stream:
+    echo = (lambda t: None) if args.quiet else (lambda t: print(t, flush=True))
+    with SpeechPipeline(sd, voices, syn_config, device=parse_device(args.device),
+                        on_sentence=echo) as speech:
         if text:
-            if not args.quiet:
-                print(text)
-            speak(voice, text, syn_config, stream)
+            for sentence in split_sentences(text):
+                speech.say(sentence)
         else:
             # Pipe mode: speak each line as it arrives.
             for line in sys.stdin:
-                line = line.strip()
-                if not line:
-                    continue
-                if not args.quiet:
-                    print(line)
-                if args.voice is None and args.language is None:
-                    detected = guess_language(line)
-                    if detected != language:
-                        language = detected
-                        voice = load_voice(DEFAULT_VOICES[language])
-                speak(voice, line, syn_config, stream)
+                if line.strip():
+                    speech.say(line.strip())
     return 0
 
 

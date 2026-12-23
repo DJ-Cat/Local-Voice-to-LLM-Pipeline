@@ -13,7 +13,6 @@ Usage:
 """
 
 import argparse
-import queue
 import shutil
 import sys
 import time
@@ -21,14 +20,8 @@ from pathlib import Path
 
 import numpy as np
 
-SAMPLE_RATE = 16000          # Whisper's native sample rate
-BLOCK_SECONDS = 0.1          # mic callback granularity
-MAX_SEGMENT_SECONDS = 28.0   # force-finalize before hitting Whisper's 30s window
-LEAD_SILENCE_KEEP = 0.5      # seconds of audio kept before speech starts
-
-
-def rms(block: np.ndarray) -> float:
-    return float(np.sqrt(np.mean(block ** 2))) if block.size else 0.0
+from audio import Microphone, Utterance, VoiceDetector, calibrate, parse_device
+from stt import ENGINES, MODEL_SIZES, Transcriber
 
 
 class LivePrinter:
@@ -45,25 +38,14 @@ class LivePrinter:
         print(f"\r\033[K{text}", flush=True)
 
 
-def transcribe_buffer(model, audio: np.ndarray, language: str | None):
-    segments, info = model.transcribe(
-        audio,
-        language=language,
-        beam_size=1,                      # greedy: fastest
-        condition_on_previous_text=False,
-        without_timestamps=True,
-        vad_filter=True,
-    )
-    text = " ".join(s.text.strip() for s in segments).strip()
-    return text, info.language
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Live microphone transcription using Whisper (fully local).")
-    parser.add_argument("-m", "--model", default="base",
-                        choices=["tiny", "base", "small", "medium", "large-v3", "turbo"],
+    parser.add_argument("-m", "--model", default="base", choices=MODEL_SIZES,
                         help="model size (default: base; use 'tiny' for lowest lag)")
+    parser.add_argument("--engine", default="auto", choices=ENGINES,
+                        help="speech recognition engine (default: auto — mlx "
+                             "on Apple Silicon, otherwise faster-whisper)")
     parser.add_argument("-l", "--language", default=None,
                         help="language code like 'en' or 'de' "
                              "(default: auto-detect, then lock)")
@@ -73,9 +55,12 @@ def main() -> int:
                         help="prefix finalized lines with [MM:SS] since start")
     parser.add_argument("-d", "--device", default=None,
                         help="input device name or index (default: system default)")
-    parser.add_argument("--gate", type=float, default=0.006,
-                        help="silence threshold (RMS); raise in noisy rooms "
-                             "(default: 0.006)")
+    parser.add_argument("--vad", choices=["silero", "rms"], default="silero",
+                        help="speech detection: 'silero' neural VAD (robust to "
+                             "noise) or 'rms' loudness gate (default: silero)")
+    parser.add_argument("--gate", type=float, default=None,
+                        help="loudness threshold for --vad rms (default: "
+                             "measured from room noise at startup)")
     parser.add_argument("--pause", type=float, default=0.7,
                         help="seconds of silence that finalize a line (default: 0.7)")
     parser.add_argument("--refresh", type=float, default=0.7,
@@ -90,34 +75,21 @@ def main() -> int:
         print(sd.query_devices())
         return 0
 
-    device = args.device
-    if device is not None and device.isdigit():
-        device = int(device)
-
     print(f"Loading Whisper model '{args.model}'...")
-    from faster_whisper import WhisperModel
-    model = WhisperModel(args.model, device="cpu", compute_type="int8")
-
-    blocks: queue.Queue[np.ndarray] = queue.Queue()
-
-    def callback(indata, frames, time_info, status):
-        if status:
-            print(f"\r\033[K audio warning: {status}", file=sys.stderr)
-        blocks.put(indata[:, 0].copy())
+    transcriber = Transcriber(args.model, args.engine)
+    detector = VoiceDetector(args.vad, gate=args.gate)
 
     printer = LivePrinter()
     language = args.language
-    audio = np.zeros(0, dtype=np.float32)
-    has_speech = False
-    trailing_silence = 0.0
+    utt = Utterance(args.pause)
     last_refresh = 0.0
     start_time = time.monotonic()
     out_file = args.output.open("a", encoding="utf-8") if args.output else None
 
-    def finalize(buf: np.ndarray) -> None:
+    def finalize(audio: np.ndarray) -> None:
         nonlocal language
-        text, detected = transcribe_buffer(model, buf, language)
-        if language is None:
+        text, detected = transcriber.transcribe(audio, language)
+        if language is None and text and detected:
             language = detected  # lock after first detection: no per-chunk lag
             print(f"\r\033[K(language locked: {language})", flush=True)
         if not text:
@@ -131,45 +103,28 @@ def main() -> int:
             out_file.write(text + "\n")
             out_file.flush()
 
-    print("Listening — speak into the microphone. Ctrl+C to stop.\n")
     try:
-        with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32",
-                            blocksize=int(SAMPLE_RATE * BLOCK_SECONDS),
-                            device=device, callback=callback):
+        with Microphone(sd, parse_device(args.device)) as mic:
+            calibrate(mic, detector)
+            print(f"Listening ({transcriber.name}) — speak into the microphone. "
+                  "Ctrl+C to stop.\n")
             while True:
-                block = blocks.get()
-                # drain anything that queued up while we were transcribing
-                while True:
-                    audio = np.concatenate([audio, block])
-                    if rms(block) >= args.gate:
-                        has_speech = True
-                        trailing_silence = 0.0
-                    else:
-                        trailing_silence += len(block) / SAMPLE_RATE
-                    try:
-                        block = blocks.get_nowait()
-                    except queue.Empty:
-                        break
-
-                if not has_speech:
-                    # keep only a short lead-in so silence never accumulates
-                    keep = int(SAMPLE_RATE * LEAD_SILENCE_KEEP)
-                    audio = audio[-keep:]
+                # take everything that queued up while we were transcribing
+                done = False
+                for block in mic.read_available():
+                    done = utt.add(block, detector.is_speech(block)) or done
+                if not utt.has_speech:
                     continue
-
-                buffer_seconds = len(audio) / SAMPLE_RATE
-                if trailing_silence >= args.pause or buffer_seconds >= MAX_SEGMENT_SECONDS:
-                    finalize(audio)
-                    audio = np.zeros(0, dtype=np.float32)
-                    has_speech = False
-                    trailing_silence = 0.0
+                if done:
+                    finalize(utt.audio)
+                    utt.reset()
                 elif time.monotonic() - last_refresh >= args.refresh:
-                    text, _ = transcribe_buffer(model, audio, language)
+                    text, _ = transcriber.transcribe(utt.audio, language)
                     printer.show_partial(text)
                     last_refresh = time.monotonic()
     except KeyboardInterrupt:
-        if has_speech and audio.size:
-            finalize(audio)
+        if utt.has_speech and utt.audio.size:
+            finalize(utt.audio)
         print("\nStopped.")
     finally:
         if out_file:
