@@ -1,0 +1,17 @@
+# Runtime dependencies (tested with Python 3.13). Install with ./setup.sh.
+faster-whisper==1.2.1
+# faster-whisper passes `metadata_errors` to av.open(), which av 16+ removed
+# (av 19 makes ./transcribe crash), so keep av below 16.
+av>=11,<16
+piper-tts==1.8.0
+anthropic==2.6.0
+sounddevice==0.5.6
+numpy==2.5.4
+onnxruntime==1.31.1
+# GPU speech recognition on Apple Silicon (used automatically when present)
+mlx-whisper==0.4.3; sys_platform == "darwin" and platform_machine == "arm64"
+# --tools: MCP server for calendar/shortcuts, and macOS Calendar access
+mcp==2.3.0
+pyobjc-framework-EventKit==13.0; sys_platform == "darwin"
+# --tools telegram (official Telegram API)
+telethon==1.46.0
